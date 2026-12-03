@@ -354,10 +354,26 @@ function mergeQuestions(local, remote) {
     return [...byDate.values()].sort((x, y) => (x.date < y.date ? -1 : x.date > y.date ? 1 : 0));
   };
   const L = local || [], R = remote || [];
+  // S6-a (bench ta1): an id match counts only when it is the SAME card (same text, or same / missing
+  // dateAdded - as mergeDefaults' FU-S1 rule). Two devices that each added a card in the browser give
+  // both the same next id; the other copy's card used to be dropped and its attempts folded into this
+  // one. Unpaired cards are matched by text next; a card left over whose id is taken gets a new id.
+  const text = (x) => String((x && x.question) || "").trim();
+  const sameCard = (a, b) => text(a) === text(b) || !a.dateAdded || !b.dateAdded || a.dateAdded === b.dateAdded;
   const rById = new Map(R.map((x) => [x.id, x]));
-  const out = L.map((x) => (rById.has(x.id) ? { ...x, attempts: mergeAttempts(x.attempts, rById.get(x.id).attempts) } : x));
-  const have = new Set(L.map((x) => x.id));
-  R.forEach((x) => { if (!have.has(x.id)) out.push(x); });
+  const pair = new Map();
+  const taken = new Set();
+  L.forEach((x, i) => { const r = rById.get(x.id); if (r && !taken.has(r) && sameCard(x, r)) { pair.set(i, r); taken.add(r); } });
+  L.forEach((x, i) => { if (pair.has(i)) return; const r = R.find((y) => !taken.has(y) && text(y) === text(x)); if (r) { pair.set(i, r); taken.add(r); } });
+  const out = L.map((x, i) => (pair.has(i) ? { ...x, attempts: mergeAttempts(x.attempts, pair.get(i).attempts) } : x));
+  const used = new Set(out.map((x) => x.id));
+  let maxId = [...L, ...R].reduce((m, x) => Math.max(m, Number(x.id) || 0), 0);
+  R.forEach((x) => {
+    if (taken.has(x)) return;
+    const y = used.has(x.id) ? { ...x, id: ++maxId } : x;
+    used.add(y.id);
+    out.push(y);
+  });
   return out;
 }
 const addFormEmpty = (fields) => fields.every((f) => !String(f || "").trim());
@@ -407,7 +423,11 @@ function mergeDefaults(loaded) {
 
   const updated = loaded.map((q) => {
     // Match by id first (handles edited question text), then fall back to text match
-    const def = defaultsById.get(q.id) || defaultsByText.get(q.question.trim());
+    // FU-S1 (HOLD): an id match counts only when it is the same card (same date added or same text) -
+    // a browser-added card can share its id with a newer default and must keep its own text.
+    const byId = defaultsById.get(q.id);
+    const sameCard = byId && (!q.dateAdded || !byId.dateAdded || q.dateAdded === byId.dateAdded || byId.question.trim() === q.question.trim());
+    const def = (sameCard ? byId : null) || defaultsByText.get(q.question.trim());
     if (!def) return q;
     matchedDefaultIds.add(def.id);
     const merged = { ...q };
@@ -619,7 +639,8 @@ function SpacedRepTracker() {
   // otherwise show a banner so half-typed text is never lost.
   const [newDay, setNewDay] = useState(false);
   const addFieldsRef = useRef([]);
-  addFieldsRef.current = [addT, addQ, addN, addS, addSource];
+  // S6-b (bench ta1): an open card edit counts as typed text too - the new-day reload used to drop it.
+  addFieldsRef.current = [addT, addQ, addN, addS, addSource, editing ? editing.value : ""];
   useEffect(() => {
     const check = () => {
       if (document.visibilityState === "hidden" || etToday() === TODAY) return;
