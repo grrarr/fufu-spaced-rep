@@ -500,6 +500,13 @@ async function storageSave(qs, prevCount) {
 
 // ── GitHub sync helpers ───────────────────────────────────────────────────────
 
+// TIER2-A 2026-12-09: GitHub's base64 holds UTF-8 bytes; atob() alone reads them as Latin-1, so every
+// non-ASCII character came back garbled and was then saved back. Matches ghWrite's encoding.
+function b64ToUtf8(b64) {
+  const bin = atob(b64.replace(/\n/g, ""));
+  return new TextDecoder().decode(Uint8Array.from(bin, (c) => c.charCodeAt(0)));
+}
+
 async function ghFetch(token) {
   try {
     const headers = { Accept: "application/vnd.github.v3+json" };
@@ -512,7 +519,7 @@ async function ghFetch(token) {
     const d = await r.json();
     let parsed;
     if (d.content) {
-      parsed = JSON.parse(atob(d.content.replace(/\n/g, "")));
+      parsed = JSON.parse(b64ToUtf8(d.content));
     } else if (d.download_url) {
       // File > 1MB: content is null, use download_url instead
       const raw = await fetch(d.download_url);
