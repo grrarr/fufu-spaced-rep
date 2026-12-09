@@ -365,7 +365,15 @@ function mergeQuestions(local, remote) {
   const taken = new Set();
   L.forEach((x, i) => { const r = rById.get(x.id); if (r && !taken.has(r) && sameCard(x, r)) { pair.set(i, r); taken.add(r); } });
   L.forEach((x, i) => { if (pair.has(i)) return; const r = R.find((y) => !taken.has(y) && text(y) === text(x)); if (r) { pair.set(i, r); taken.add(r); } });
-  const out = L.map((x, i) => (pair.has(i) ? { ...x, attempts: mergeAttempts(x.attempts, pair.get(i).attempts) } : x));
+  // TIER2-A item 2 2026-12-09: card fields come from the copy with the newer `editedAt` stamp (ms);
+  // with no stamp on the other copy (old data), the local copy wins exactly as before.
+  const newerEdit = (x, r) => Number(r.editedAt || 0) > Number(x.editedAt || 0);
+  const out = L.map((x, i) => {
+    if (!pair.has(i)) return x;
+    const r = pair.get(i);
+    const base = newerEdit(x, r) ? { ...r, id: x.id } : x;
+    return { ...base, attempts: mergeAttempts(x.attempts, r.attempts) };
+  });
   const used = new Set(out.map((x) => x.id));
   let maxId = [...L, ...R].reduce((m, x) => Math.max(m, Number(x.id) || 0), 0);
   R.forEach((x) => {
@@ -377,6 +385,58 @@ function mergeQuestions(local, remote) {
   return out;
 }
 const addFormEmpty = (fields) => fields.every((f) => !String(f || "").trim());
+
+// TIER2-A item 1 2026-12-09: Undo no longer deletes the attempt (the merge brought it back from the
+// other copy). It writes a stamped marker on the same date: {..., undone: true, at: newer}. The newer
+// `at` wins the merge above; due dates, counts and "done today" read only the live attempts.
+const liveAttempts = (atts) => (atts || []).map((a) => (typeof a === "string" ? { date: a, result: "pass" } : a)).filter((a) => !a.undone);
+function undoLastAttempt(q, now) {
+  const atts = (q.attempts || []).map((a) => (typeof a === "string" ? { date: a, result: "pass" } : a));
+  let i = atts.length - 1;
+  while (i >= 0 && atts[i].undone) i--;
+  if (i < 0) return q;
+  const a = atts[i];
+  const out = [...atts];
+  out[i] = { date: a.date, result: a.result, at: Math.max(now, Number(a.at || 0) + 1), undone: true };
+  return { ...q, attempts: out };
+}
+
+// TIER2-A item 4 2026-12-09: import merges by card like GitHub sync - every attempt in either copy is
+// kept; a card with no `attempts` field is read as none (it used to blank the page).
+function importMerge(current, incoming) {
+  const clean = (incoming || []).filter((q) => q && typeof q.question === "string").map((q) => ({
+    ...q, attempts: (Array.isArray(q.attempts) ? q.attempts : []).map((a) => (typeof a === "string" ? { date: a, result: "pass" } : a)),
+  }));
+  return mergeQuestions(current, clean);
+}
+
+// TIER2-A item 3 2026-12-09: after a save that had to merge (409 or first write), fold the written list
+// into the CURRENT list instead of replacing it - a click that landed during the round trip stays, and
+// a card deleted during it (in the sent list, gone from the current one) stays deleted.
+function adoptMerged(current, sent, written) {
+  const key = (q) => `${q.id}|${String(q.question || "").trim()}`;
+  const curKeys = new Set(current.map(key));
+  const deleted = new Set(sent.map(key).filter((k) => !curKeys.has(k)));
+  return mergeQuestions(current, written).filter((q) => !deleted.has(key(q)));
+}
+
+// TIER2-A item 2 2026-12-09: a built-in card (one from DEFAULT_QUESTIONS, matched the way mergeDefaults
+// matches) gets these fields re-forced from the defaults on every load, so an in-app edit cannot stick.
+const BUILTIN_FIELDS = ["question", "solution", "notes", "kind", "source"];
+function isBuiltInCard(q, defaults) {
+  const qt = String(q.question || "").trim();
+  return (defaults || []).some((d) => (d.id === q.id && (!q.dateAdded || !d.dateAdded || q.dateAdded === d.dateAdded || d.question.trim() === qt)) || d.question.trim() === qt);
+}
+
+// TIER2-A item 3 2026-12-09: run async jobs one after another (saves no longer overlap).
+function makeSerialQueue() {
+  let tail = Promise.resolve();
+  return (job) => {
+    const run = tail.then(job, job);
+    tail = run.catch(() => {});
+    return run;
+  };
+}
 // ---- end pure mergeQuestions ----
 const STORAGE_KEY = "fufu-spaced-rep-v1";
 const BACKUP_KEY = "fufu-spaced-rep-v1-backup";
@@ -400,7 +460,7 @@ const getInterval = (streak, lastResult) =>
 const normAttempt = (a) => typeof a === "string" ? { date: a, result: "pass" } : a;
 
 function getDue(q) {
-  const attempts = q.attempts.map(normAttempt);
+  const attempts = liveAttempts(q.attempts);  // TIER2-A item 1 2026-12-09: undone markers skipped
   if (!attempts.length) return { due: true, ago: null, next: 3 };
   const last = attempts[attempts.length - 1];
   const ago = daysBetween(last.date, TODAY);
@@ -616,7 +676,18 @@ function SpacedRepTracker() {
     setTimeout(() => setToast(null), 2500);
   }, []);
 
-  const save = useCallback(async (newQs) => {
+  // TIER2-A item 3 2026-12-09: saves run one after another; each writes the CURRENT list (qsRef), and a
+  // merged result is folded into the current list (adoptMerged) rather than replacing it.
+  const qsRef = useRef([]);
+  qsRef.current = qs;
+  const saveQueueRef = useRef(null);
+  if (!saveQueueRef.current) saveQueueRef.current = makeSerialQueue();
+  const save = useCallback((newQs) => {
+    qsRef.current = newQs;
+    return saveQueueRef.current(() => saveNow());
+  }, []);
+  const saveNow = async () => {
+    const newQs = qsRef.current;
     await storageSave(newQs, prevCountRef.current);
     prevCountRef.current = newQs.length;
     const token = ghTokenRef.current;
@@ -641,12 +712,16 @@ function SpacedRepTracker() {
           toWrite = mergeQuestions(newQs, existing.questions);
           newSha = await ghWrite(token, toWrite, existing.sha);
         }
-        if (toWrite !== newQs) { setQs(toWrite); await storageSave(toWrite, prevCountRef.current); prevCountRef.current = toWrite.length; }
+        if (toWrite !== newQs) {
+          const adopted = adoptMerged(qsRef.current, newQs, toWrite);
+          qsRef.current = adopted;
+          setQs(adopted); await storageSave(adopted, prevCountRef.current); prevCountRef.current = adopted.length;
+        }
         ghShaRef.current = newSha;
         setGhStatus("synced");
       } catch { setGhStatus("error"); }
     }
-  }, []);
+  };
 
   // FT-A2: on a new Eastern day, reload (TODAY is fixed at load) if the add-card form is empty;
   // otherwise show a banner so half-typed text is never lost.
@@ -721,7 +796,7 @@ function SpacedRepTracker() {
     setTab("all");
   };
 
-  const hasAttemptToday = (q) => q.attempts.some((a) => normAttempt(a).date === TODAY);
+  const hasAttemptToday = (q) => liveAttempts(q.attempts).some((a) => a.date === TODAY);  // TIER2-A item 1
 
   const doAttempt = async (id, result) => {
     const updated = qs.map((q) => {
@@ -739,9 +814,8 @@ function SpacedRepTracker() {
   };
 
   const doUndo = async (id) => {
-    const updated = qs.map((q) =>
-      q.id === id && q.attempts.length ? { ...q, attempts: q.attempts.slice(0, -1) } : q
-    );
+    // TIER2-A item 1 2026-12-09: a stamped "undone" marker, not a deletion - it now sticks across devices
+    const updated = qs.map((q) => (q.id === id ? undoLastAttempt(q, Date.now()) : q));
     setQs(updated);
     await save(updated);
     flash("Last attempt undone");
@@ -761,8 +835,16 @@ function SpacedRepTracker() {
 
   const commitEdit = async () => {
     if (!editing) return;
+    // TIER2-A item 2 2026-12-09: a built-in card's text is re-forced from DEFAULT_QUESTIONS on load, so
+    // say so instead of a false "Saved"; other edits are stamped `editedAt` so the newer edit wins a merge
+    const card = qs.find((q) => q.id === editing.id);
+    if (card && BUILTIN_FIELDS.includes(editing.field) && isBuiltInCard(card, DEFAULT_QUESTIONS)) {
+      setEditing(null);
+      flash("built-in card: edit it in Claude Code");
+      return;
+    }
     const updated = qs.map((q) =>
-      q.id === editing.id ? { ...q, [editing.field]: editing.value.trim() } : q
+      q.id === editing.id ? { ...q, [editing.field]: editing.value.trim(), editedAt: Date.now() } : q
     );
     setQs(updated);
     await save(updated);
@@ -790,14 +872,11 @@ function SpacedRepTracker() {
         const parsed = JSON.parse(ev.target.result);
         const incoming = Array.isArray(parsed) ? parsed : parsed.questions;
         if (!Array.isArray(incoming)) throw new Error("bad format");
-        const existingTexts = new Set(qs.map((q) => q.question.trim()));
-        const fresh = incoming.filter((q) => !existingTexts.has(q.question.trim()));
-        let id = nextId(qs) - 1;
-        const renumbered = fresh.map((q) => ({ ...q, id: ++id }));
-        const merged = [...qs, ...renumbered];
+        // TIER2-A item 4 2026-12-09: merge by card (attempts kept), not "add only new text"
+        const merged = importMerge(qs, incoming);
         setQs(merged);
         await save(merged);
-        flash(`${renumbered.length} added, ${incoming.length - renumbered.length} dupes skipped`);
+        flash(`${merged.length - qs.length} added, ${incoming.length - (merged.length - qs.length)} merged into existing cards`);
       } catch { flash("Import failed: invalid JSON"); }
     };
     reader.readAsText(file);
@@ -818,7 +897,8 @@ function SpacedRepTracker() {
       // FT-A3: a new key on this device must not overwrite GitHub's attempts - merge first
       const toWrite = existing ? mergeQuestions(qs, existing.questions) : qs;
       const newSha = await ghWrite(t, toWrite, sha);
-      if (toWrite !== qs) { setQs(toWrite); await storageSave(toWrite, prevCountRef.current); prevCountRef.current = toWrite.length; }
+      // TIER2-A item 3 2026-12-09: fold into the current list (a click during the round trip stays)
+      if (toWrite !== qs) { const adopted = adoptMerged(qsRef.current, qs, toWrite); qsRef.current = adopted; setQs(adopted); await storageSave(adopted, prevCountRef.current); prevCountRef.current = adopted.length; }
       ghShaRef.current = newSha;
       setGhStatus("synced");
       flash("Connected to GitHub");
@@ -856,13 +936,14 @@ function SpacedRepTracker() {
   const sorted = [...searched].sort((a, b) => {
     // In review tab, push failed-today questions to the bottom
     if (tab === "review") {
-      const aFail = hasAttemptToday(a) && a.attempts.map(normAttempt).find((x) => x.date === TODAY)?.result === "fail";
-      const bFail = hasAttemptToday(b) && b.attempts.map(normAttempt).find((x) => x.date === TODAY)?.result === "fail";
+      const aFail = hasAttemptToday(a) && liveAttempts(a.attempts).find((x) => x.date === TODAY)?.result === "fail";
+      const bFail = hasAttemptToday(b) && liveAttempts(b.attempts).find((x) => x.date === TODAY)?.result === "fail";
       if (aFail !== bFail) return aFail ? 1 : -1;
     }
     if (sort === "stalest") {
-      const aL = a.attempts.length ? normAttempt(a.attempts[a.attempts.length - 1]).date : "0000";
-      const bL = b.attempts.length ? normAttempt(b.attempts[b.attempts.length - 1]).date : "0000";
+      const aLive = liveAttempts(a.attempts), bLive = liveAttempts(b.attempts);
+      const aL = aLive.length ? aLive[aLive.length - 1].date : "0000";
+      const bL = bLive.length ? bLive[bLive.length - 1].date : "0000";
       return aL < bL ? -1 : aL > bL ? 1 : 0;
     }
     if (sort === "oldest") return a.dateAdded < b.dateAdded ? -1 : 1;
@@ -1024,7 +1105,7 @@ function SpacedRepTracker() {
             {sorted.map((q) => {
               const { due, ago, next } = getDue(q);
               const doneToday = hasAttemptToday(q);
-              const todayResult = doneToday ? q.attempts.map(normAttempt).find((a) => a.date === TODAY)?.result : null;
+              const todayResult = doneToday ? liveAttempts(q.attempts).find((a) => a.date === TODAY)?.result : null;
               const isExp = expanded === q.id;
               const isDel = delConfirm === q.id;
               const isEditing = editing?.id === q.id;
@@ -1068,7 +1149,7 @@ function SpacedRepTracker() {
                         color: due && !doneToday ? C.warn : todayResult === "pass" ? C.good : todayResult === "fail" ? C.danger : C.dim }}>
                         {doneToday ? (todayResult === "pass" ? "✓ today" : "✗ today") : agoLabel(ago)}
                       </div>
-                      <div style={{ fontFamily: MONO, fontSize: 10, color: C.dim }}>{q.attempts.length}x · {next}d</div>
+                      <div style={{ fontFamily: MONO, fontSize: 10, color: C.dim }}>{liveAttempts(q.attempts).length}x · {next}d</div>
                     </div>
                   </div>
 
@@ -1077,9 +1158,9 @@ function SpacedRepTracker() {
                     <div style={{ borderTop: `1px solid ${C.border}`, padding: "10px 14px", background: C.cardAlt }}>
                       <div style={{ fontFamily: MONO, fontSize: 11, color: C.dim, marginBottom: 10, lineHeight: 1.6 }}>
                         <div>
-                          Attempts ({q.attempts.length}):{" "}
-                          {q.attempts.length
-                            ? q.attempts.map(normAttempt).map((a) => {
+                          Attempts ({liveAttempts(q.attempts).length}):{" "}
+                          {liveAttempts(q.attempts).length
+                            ? liveAttempts(q.attempts).map((a) => {
                                 const d = daysBetween(a.date, TODAY);
                                 const icon = a.result === "pass" ? "✓" : "✗";
                                 const color = a.result === "pass" ? C.good : C.danger;
@@ -1126,8 +1207,8 @@ function SpacedRepTracker() {
                           <button onClick={(e) => { e.stopPropagation(); startEdit(q, "notes"); }} style={btn(C.card, C.dim)}>Edit Notes</button>
                           <button onClick={(e) => { e.stopPropagation(); startEdit(q, "solution"); }} style={btn(C.card, C.dim)}>Edit Solution</button>
                           <button onClick={(e) => { e.stopPropagation(); startEdit(q, "source"); }} style={btn(C.card, C.dim)}>Edit Source</button>
-                          <button onClick={(e) => { e.stopPropagation(); doUndo(q.id); }} disabled={!q.attempts.length}
-                            style={{ ...btn(C.card, C.dim), opacity: q.attempts.length ? 1 : 0.3, cursor: q.attempts.length ? "pointer" : "default" }}>
+                          <button onClick={(e) => { e.stopPropagation(); doUndo(q.id); }} disabled={!liveAttempts(q.attempts).length}
+                            style={{ ...btn(C.card, C.dim), opacity: liveAttempts(q.attempts).length ? 1 : 0.3, cursor: liveAttempts(q.attempts).length ? "pointer" : "default" }}>
                             Undo attempt
                           </button>
                           <button onClick={(e) => { e.stopPropagation(); setDelConfirm(q.id); }} style={btn(C.card, C.danger)}>Delete</button>
