@@ -16,6 +16,8 @@ const path = require('path');
 const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
 const from = html.indexOf('const daysBetween = ');
 const to = html.indexOf('async function ghFetch(');
+// TIER2-A item 1 2026-12-09: getDue now reads liveAttempts from the pure mergeQuestions block
+const pureBlock = html.match(/\/\/ ---- pure: mergeQuestions ----([\s\S]*?)\/\/ ---- end pure mergeQuestions ----/)[1];
 
 function load({ today = '2026-12-02', defaults = [], storage = {} } = {}) {
   const sets = [];
@@ -27,7 +29,7 @@ function load({ today = '2026-12-02', defaults = [], storage = {} } = {}) {
   };
   // eslint-disable-next-line no-new-func
   const lib = new Function('TODAY', 'DEFAULT_QUESTIONS', 'window', 'STORAGE_KEY', 'BACKUP_KEY',
-    html.slice(from, to) +
+    pureBlock + html.slice(from, to) +
     '\nreturn { daysBetween, getInterval, getDue, mergeDefaults, nextId, storageLoad, storageSave };')(
     today, defaults, window, 'fufu-spaced-rep-v1', 'fufu-spaced-rep-v1-backup');
   return Object.assign(lib, { sets, storage });
