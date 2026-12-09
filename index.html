@@ -443,10 +443,16 @@ function mergeDefaults(loaded) {
     return merged;
   });
   // Add entirely new defaults not yet in storage — keep original ids when possible
-  let maxId = updated.reduce((m, q) => Math.max(m, q.id), 0);
+  // TIER2-A 2026-12-09: maxId also covers the defaults and every handed-out id is recorded - a browser
+  // card on id 26 plus new defaults 26 and 27 used to give two cards id 27 (Pass/Delete/edit hit both)
+  let maxId = [...updated, ...DEFAULT_QUESTIONS].reduce((m, q) => Math.max(m, Number(q.id) || 0), 0);
   const usedIds = new Set(updated.map((q) => q.id));
   const missing = DEFAULT_QUESTIONS.filter((d) => !matchedDefaultIds.has(d.id));
-  const merged = [...updated, ...missing.map((d) => usedIds.has(d.id) ? { ...d, id: ++maxId } : d)];
+  const merged = [...updated, ...missing.map((d) => {
+    const y = usedIds.has(d.id) ? { ...d, id: ++maxId } : d;
+    usedIds.add(y.id);
+    return y;
+  })];
   // Deduplicate by question text — keeps first occurrence (the id-matched one),
   // removes orphan duplicates left by old text-based matching
   const seenText = new Set();
